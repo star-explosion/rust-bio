@@ -1,0 +1,48 @@
+name: Compare stable Clippy findings against the base with a common lockfile
+on:
+  push:
+    branches: ['verify/check-upstream-ids-0a69af4']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 0a69af4149290ec30d85a8df1e2c0175a25f4989
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact source
+        run: |
+          test "$(git rev-parse HEAD)" = 0a69af4149290ec30d85a8df1e2c0175a25f4989
+          test "$(git rev-parse HEAD^)" = 1493d647a97ef454aa54a5d5800b1d6d4ef7586b
+          git diff --check HEAD^ HEAD
+          rustup default stable
+          rustc --version
+      - name: Verify the default build and compare the optional SIMD dependency
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/old" HEAD^
+          cargo generate-lockfile
+          cp Cargo.lock "$RUNNER_TEMP/old/Cargo.lock"
+          for rev in old new; do
+            cd "$GITHUB_WORKSPACE"
+            if [ "$rev" = old ]; then cd "$RUNNER_TEMP/old"; fi
+            git rev-parse HEAD
+            cargo fmt -- --check
+            cargo clippy --locked 2>&1 | tee "$RUNNER_TEMP/$rev.default"
+            cargo test --locked --all --no-fail-fast
+            cargo tree --locked --all-features -i bytecount
+            code=0
+            cargo clippy --locked --all-features >"$RUNNER_TEMP/$rev.all" 2>&1 || code=$?
+            echo "CONTROL $rev all-features exit $code"
+            test "$code" = 101
+            grep -F 'could not compile `bytecount`' "$RUNNER_TEMP/$rev.all"
+            grep '^error' "$RUNNER_TEMP/$rev.all" | tee "$RUNNER_TEMP/$rev.errors"
+            grep '^warning:' "$RUNNER_TEMP/$rev.default" | sort > "$RUNNER_TEMP/$rev.warnings" || true
+          done
+          cd "$RUNNER_TEMP"
+          diff -u old.errors new.errors
+          diff -u old.warnings new.warnings
+          echo 'CHECK identical all-feature errors and default warning summaries'
