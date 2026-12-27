@@ -273,7 +273,7 @@ where
                 return Err(ReadError::MissingAt);
             }
             let mut header_fields = self.line_buffer[1..].trim_end().splitn(2, ' ');
-            record.id = header_fields.next().unwrap_or_default().to_owned();
+            record.id.push_str(header_fields.next().unwrap_or_default());
             record.desc = header_fields.next().map(|s| s.to_owned());
             self.line_buffer.clear();
 

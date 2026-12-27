@@ -352,7 +352,7 @@ where
             return Err(io::Error::other("Expected > at record start."));
         }
         let mut header_fields = self.line[1..].trim_end().splitn(2, char::is_whitespace);
-        record.id = header_fields.next().map(|s| s.to_owned()).unwrap();
+        record.id.push_str(header_fields.next().unwrap());
         record.desc = header_fields.next().map(|s| s.to_owned());
         loop {
             self.line.clear();
@@ -1265,6 +1265,10 @@ TTTA
             record.seq().to_vec(),
             b"ACCGTAGGCTGACCGTAGGCTGAACGTAGGCTGAAAGTAGGCTGAAAACCCC".to_vec()
         );
+
+        fa_reader.read(&mut record).unwrap();
+        assert_eq!(record.id(), "id2");
+        assert_eq!(record.desc(), None);
     }
 
     #[test]
