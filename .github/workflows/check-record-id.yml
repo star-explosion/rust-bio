@@ -1,0 +1,30 @@
+name: Test reusable FASTA and FASTQ record IDs
+on:
+  push:
+    branches: ['verify/reused-ids-0a69af4']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 0a69af4149290ec30d85a8df1e2c0175a25f4989
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact source
+        run: |
+          test "$(git rev-parse HEAD)" = 0a69af4149290ec30d85a8df1e2c0175a25f4989
+          test "$(git rev-parse HEAD^)" = 1493d647a97ef454aa54a5d5800b1d6d4ef7586b
+          git diff --check HEAD^ HEAD
+          rustup default stable
+          rustc --version
+      - name: Check formatting
+        run: cargo fmt -- --check
+      - name: Run unit and documentation tests
+        run: cargo test --all --no-fail-fast
+      - name: Check lints
+        if: always()
+        run: cargo clippy --all-features
