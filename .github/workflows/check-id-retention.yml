@@ -1,0 +1,153 @@
+name: Measure retained heap bytes and test MSRV and beta readers
+on:
+  push:
+    branches: ['verify/record-id-retention-0a69af4']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 0a69af4149290ec30d85a8df1e2c0175a25f4989
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact source
+        run: |
+          test "$(git rev-parse HEAD)" = 0a69af4149290ec30d85a8df1e2c0175a25f4989
+          test "$(git rev-parse HEAD^)" = 1493d647a97ef454aa54a5d5800b1d6d4ef7586b
+          git diff --check HEAD^ HEAD
+          rustup default stable
+          rustc --version
+      - name: Measure live requested bytes across both API lifetimes
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/parent" HEAD^
+          cargo generate-lockfile
+          cp Cargo.lock "$RUNNER_TEMP/parent/Cargo.lock"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/shared"
+          cd "$RUNNER_TEMP"
+          for f in hairpin.fa mature.fa Illimina1.8.fq nanopore.fq; do
+            curl -fsSL --retry 3 "https://raw.githubusercontent.com/shenwei356/seqkit/be721f08f04a8122ea4fd56cce7a2ac7027bd3aa/tests/$f.gz" | gzip -dc > "$f"
+          done
+          cat >"$RUNNER_TEMP/memory.rs" <<'RS'
+          use bio::io::{fasta::{self, FastaRead}, fastq::{self, FastqRead}};
+          use std::{alloc::{System,GlobalAlloc,Layout},sync::atomic::{AtomicUsize,Ordering::Relaxed},hint::black_box};
+          static LIVE: AtomicUsize = AtomicUsize::new(0);
+          #[global_allocator]
+          static COUNT: Count = Count;
+          struct Count;
+          unsafe impl GlobalAlloc for Count {
+              unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                  let p = unsafe { System.alloc(layout) };
+                  if !p.is_null() { LIVE.fetch_add(layout.size(),Relaxed); }
+                  p
+              }
+              unsafe fn dealloc(&self,p:*mut u8,layout:Layout) {
+                  LIVE.fetch_sub(layout.size(),Relaxed);
+                  unsafe { System.dealloc(p,layout) };
+              }
+              unsafe fn realloc(&self,p:*mut u8,layout:Layout,size:usize) -> *mut u8 {
+                  let q=unsafe { System.realloc(p,layout,size) };
+                  if !q.is_null() {
+                      LIVE.fetch_sub(layout.size(),Relaxed);
+                      LIVE.fetch_add(size,Relaxed);
+                  }
+                  q
+              }
+          }
+          fn live()->usize { LIVE.load(Relaxed) }
+          macro_rules! check {
+              ($kind:ident,$head:expr,$tail:expr,$files:expr) => {{
+                  for len in [8,64,65536,1048576] {
+                      let big="z".repeat(len);
+                      let short=format!("{}short{}",$head,$tail);
+                      let data=format!("{}{}{}{}",$head,big,$tail,short.repeat(4096));
+                      let start=live();
+                      let mut reader=$kind::Reader::new(data.as_bytes());
+                      let mut record=$kind::Record::new();
+                      reader.read(&mut record).unwrap();
+                      assert_eq!(record.id(),big);
+                      for _ in 0..4096 {
+                          reader.read(&mut record).unwrap();
+                          assert_eq!(record.id(),"short");
+                          assert_eq!(record.seq(),b"ACGT");
+                          assert!(record.desc().is_none());
+                      }
+                      let short_live=live()-start;
+                      reader.read(&mut record).unwrap();
+                      assert!(record.is_empty());
+                      let eof=live()-start;
+                      drop(reader);
+                      let kept=live()-start;
+                      black_box(&record);
+                      drop(record);
+                      let residual=live() as isize-start as isize;
+                      println!("RESULT {} reuse first={} final=5 live={} eof={} record={} after_drop={}",stringify!($kind),len,short_live,eof,kept,residual);
+                      assert_eq!(residual,0);
+                  }
+                  let store=|label:&str, data:&[u8], n:usize| {
+                      let mut records=Vec::<$kind::Record>::with_capacity(n);
+                      let start=live();
+                      for row in $kind::Reader::new(data).records(){records.push(row.unwrap());}
+                      let kept=live()-start;
+                      assert_eq!(records.len(),n);
+                      let extra:usize=records.iter().map(|r|8usize.saturating_sub(r.id().len())).sum();
+                      let small=records.iter().filter(|r|r.id().len()<8).count();
+                      records.clear();
+                      let residual=live() as isize-start as isize;
+                      println!("RESULT {} iter {} n={} short={} potential={} kept={} after_clear={}",stringify!($kind),label,n,small,extra,kept,residual);
+                      assert_eq!(residual,0);
+                  };
+                  for len in [1,5,8,20] {
+                      let data=format!("{}{}{}",$head,"x".repeat(len),$tail).repeat(4096);
+                      store(&format!("id{}",len),data.as_bytes(),4096);
+                  }
+                  for (name,n) in $files {
+                      let data=std::fs::read(name).unwrap();
+                      store(name,&data,n);
+                  }
+              }}
+          }
+          fn main() {
+              println!("INPUT live requested heap bytes excluding input and outer record vector");
+              check!(fasta,">","\nACGT\n",[("hairpin.fa",28645),("mature.fa",35828)]);
+              check!(fastq,"@","\nACGT\n+\nIIII\n",[("Illimina1.8.fq",10000),("nanopore.fq",4000)]);
+          }
+          RS
+          for rev in parent candidate; do
+            if [ "$rev" = parent ]; then cd "$RUNNER_TEMP/parent"; else cd "$GITHUB_WORKSPACE"; cargo clean --release -p bio; fi
+            echo "CONTROL $rev $(git rev-parse HEAD)"
+            git diff --exit-code -- src
+            mkdir -p src/bin
+            cp "$RUNNER_TEMP/memory.rs" src/bin/memory.rs
+            cargo build --locked --release --bin memory
+            cd "$RUNNER_TEMP"
+            "$CARGO_TARGET_DIR/release/memory" | tee "$rev.txt"
+          done
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: ['1.88.0', beta]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.channel }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 0a69af4149290ec30d85a8df1e2c0175a25f4989
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Test unmodified candidate using upstream CI flags
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = 0a69af4149290ec30d85a8df1e2c0175a25f4989
+          test "$(git rev-parse HEAD^)" = 1493d647a97ef454aa54a5d5800b1d6d4ef7586b
+          git diff --check HEAD^ HEAD
+          grep -F '1.88.0' README.md
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustc --version
+          cargo test --all --no-fail-fast
