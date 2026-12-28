@@ -1,0 +1,155 @@
+name: Compare fresh allocations and exact growth on the fastx bench fixtures
+on:
+  push:
+    branches: ['verify/fastx-id-capacity-0a69af4']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 0a69af4149290ec30d85a8df1e2c0175a25f4989
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact source
+        run: |
+          test "$(git rev-parse HEAD)" = 0a69af4149290ec30d85a8df1e2c0175a25f4989
+          test "$(git rev-parse HEAD^)" = 1493d647a97ef454aa54a5d5800b1d6d4ef7586b
+          git diff --check HEAD^ HEAD
+          rustup default stable
+          rustc --version
+      - name: Build both nightly benchmarks against identical dependencies
+        run: |
+          set -euo pipefail
+          grep -m1 'model name' /proc/cpuinfo
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf 'src/io/fasta.rs\nsrc/io/fastq.rs')"
+          rustup toolchain install nightly --profile minimal
+          rustc +nightly --version
+          git worktree add --detach ../before HEAD^
+          cargo +nightly generate-lockfile
+          cp Cargo.lock ../before/Cargo.lock
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/compiled"
+          cat > ../extra.rs <<'RS'
+
+          // Verification only: run both interfaces on the built-in FASTA sample
+          // and an equivalent FASTQ sample with constant quality strings.
+          use bio::io::{fastq, fasta::FastaRead, fastq::FastqRead};
+          use std::hint::black_box;
+          fn same_fastq() -> Vec<u8> {
+              let mut out = Vec::new();
+              for record in fasta::Reader::new(&gen_random_fasta().unwrap()[..]).records() {
+                  let rec = record.unwrap();
+                  writeln!(&mut out, "@{} {}\n{}\n+\n{}", rec.id(), rec.desc().unwrap(),
+                           std::str::from_utf8(rec.seq()).unwrap(), "I".repeat(SEQ_LEN)).unwrap();
+              }
+              out
+          }
+          use std::io::Write;
+          macro_rules! both {
+              ($borrow:ident, $owned:ident, $kind:ident, $data:expr) => {
+                  #[bench]
+                  fn $borrow(b: &mut Bencher) {
+                      let input = $data;
+                      let mut reference = $kind::Reader::new(&input[..]).records();
+                      let mut reader = $kind::Reader::new(&input[..]);
+                      let mut record = $kind::Record::new();
+                      for _ in 0..FASTA_SIZE {
+                          reader.read(&mut record).unwrap();
+                          assert_eq!(record, reference.next().unwrap().unwrap());
+                      }
+                      reader.read(&mut record).unwrap();
+                      assert!(record.is_empty() && reference.next().is_none());
+                      b.iter(|| {
+                          let mut reader = $kind::Reader::new(&input[..]);
+                          let mut record = $kind::Record::new();
+                          let mut bases = 0;
+                          loop {
+                              reader.read(&mut record).unwrap();
+                              if record.is_empty() {break;}
+                              bases += black_box(&record).seq().len();
+                          }
+                          assert_eq!(bases, FASTA_SIZE * SEQ_LEN);
+                          bases
+                      });
+                  }
+                  #[bench]
+                  fn $owned(b: &mut Bencher) {
+                      let input = $data;
+                      b.iter(|| {
+                          let mut bases = 0;
+                          for r in $kind::Reader::new(&input[..]).records() {
+                              bases += black_box(&r.unwrap()).seq().len();
+                          }
+                          assert_eq!(bases, FASTA_SIZE * SEQ_LEN);
+                          bases
+                      });
+                  }
+              }
+          }
+          both!(reuse_fasta, owned_fasta, fasta, gen_random_fasta().unwrap());
+          both!(reuse_fastq, owned_fastq, fastq, same_fastq());
+          RS
+          root="$PWD"
+          for v in before fresh fit; do
+            if [ "$v" = before ]; then
+              cd "$root/../before"
+            else
+              cd "$root"
+              git restore --source=HEAD -- src/io/fasta.rs src/io/fastq.rs benches/fastx.rs
+              python3 - "$v" <<'BUILD'
+          import sys
+          from pathlib import Path
+          for kind in ['fasta','fastq']:
+              f=Path('src/io')/(kind+'.rs')
+              code=f.read_text()
+              expr='header_fields.next().unwrap()' if kind=='fasta' else 'header_fields.next().unwrap_or_default()'
+              pad=' '*(8 if kind=='fasta' else 12)
+              old='record.id.push_str('+expr+');'
+              assert code.count(old)==1
+              test='record.id.capacity() == 0' if sys.argv[1]=='fresh' else 'record.id.capacity() < id.len()'
+              new=('\n'+pad).join(['let id = '+expr+';', 'if '+test+' {','    record.id = id.to_owned();','} else {','    record.id.push_str(id);','}'])
+              f.write_text(code.replace(old,new))
+          BUILD
+              git diff -- src/io/fasta.rs src/io/fastq.rs
+              git diff --check
+              cargo +stable fmt -- --check
+            fi
+            cargo +nightly clean --release -p bio
+            sed -i 's/record\.check()\.map_err(|e| e\.to_owned())/record.check().map_err(|e| e.to_string())/g' benches/fastx.rs
+            test "$(grep -c 'record.check().map_err(|e| e.to_string())' benches/fastx.rs)" = 2
+            git diff -- benches/fastx.rs
+            cat ../extra.rs >> benches/fastx.rs
+            cmp benches/fastx.rs "$root/../before/benches/fastx.rs"
+            cargo +nightly bench --locked --bench fastx --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/$v.json"
+            exe=$(python3 -c 'import sys,json;print(next(x["executable"] for x in map(json.loads,sys.stdin) if x.get("executable") and x["target"]["name"]=="fastx"))' < "$RUNNER_TEMP/$v.json")
+            cp "$exe" "$RUNNER_TEMP/$v"
+            git diff --check -- src
+          done
+          cmp Cargo.lock ../before/Cargo.lock
+          if cmp -s "$RUNNER_TEMP/fresh" "$RUNNER_TEMP/fit"; then exit 1; fi
+      - name: Run all six native and four paired controls in balanced order
+        run: |
+          python3 -u - <<'PY'
+          import os, subprocess, re, statistics
+          from pathlib import Path
+          root=Path(os.environ['RUNNER_TEMP'])
+          import itertools
+          tags=['before','fresh','fit']
+          results={}
+          for trial,order in enumerate(itertools.permutations(tags)):
+              for tag in order:
+                  out=subprocess.check_output([str(root/tag),'--bench','--test-threads=1'],text=True)
+                  if trial==0:print('CONTROL',tag,out)
+                  pairs=re.findall(r'test (\w+) +\.+ bench: +([\d.,]+) ns/iter',out)
+                  assert len(pairs)==10,out
+                  for n,ns in pairs:
+                      results.setdefault(n,{v:[]for v in tags})[tag].append(float(ns.replace(',','')))
+                  print('ROUND',trial,tag)
+          print('ORDER before fresh fit')
+          for name,values in results.items():
+              times=list(map(statistics.median,values.values()))
+              print('RESULT',name,'ns/100',*[round(v,1)for v in times],'time pct',*[round((v/times[0]-1)*100,2)for v in times[1:]],'wins',*[sum(i>j for i,j in zip(values['before'],values[k]))for k in tags[1:]])
+          PY
