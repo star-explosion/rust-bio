@@ -1,0 +1,275 @@
+name: Check fresh and capacity-based ID allocation on the same SeqKit fixtures
+on:
+  push:
+    branches: ['verify/record-id-real-capacity-0a69af4']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 0a69af4149290ec30d85a8df1e2c0175a25f4989
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact source
+        run: |
+          test "$(git rev-parse HEAD)" = 0a69af4149290ec30d85a8df1e2c0175a25f4989
+          test "$(git rev-parse HEAD^)" = 1493d647a97ef454aa54a5d5800b1d6d4ef7586b
+          git diff --check HEAD^ HEAD
+          rustup default stable
+          rustc --version
+      - name: Build each reader and separate instruments
+        run: |
+          grep -m1 "model name" /proc/cpuinfo
+          cd "$GITHUB_WORKSPACE"
+          git worktree add --detach "$RUNNER_TEMP/base" HEAD^
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/shared"
+          cat >"$RUNNER_TEMP/read.rs" <<'RS'
+          use bio::io::{fasta::{self, FastaRead}, fastq::{self, FastqRead}};
+          use std::{hint::black_box, time::Instant, io::{Write,BufWriter}, sync::atomic::{AtomicUsize, Ordering}};
+          static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+          static REALLOCS: AtomicUsize = AtomicUsize::new(0);
+          #[cfg(count)]
+          mod counting {
+              use super::*;
+              use std::alloc::{System, GlobalAlloc, Layout};
+              #[global_allocator]
+              static GLOBAL: Count = Count;
+              struct Count;
+              unsafe impl GlobalAlloc for Count {
+                  unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                      ALLOCS.fetch_add(1,Ordering::Relaxed);
+                      System.alloc(layout)
+                  }
+                  unsafe fn dealloc(&self, ptr:*mut u8, layout:Layout) {
+                      System.dealloc(ptr,layout)
+                  }
+                  unsafe fn realloc(&self, ptr:*mut u8, layout:Layout, size:usize) -> *mut u8 {
+                      REALLOCS.fetch_add(1,Ordering::Relaxed);
+                      System.realloc(ptr,layout,size)
+                  }
+              }
+          }
+          macro_rules! stream {
+              ($f:ident,$kind:ident) => {
+                  fn $f(bytes:std::fs::File,reuse:bool,mut output:Option<&mut dyn Write>) -> usize {
+                      let mut reader=$kind::Reader::new(bytes);
+                      let mut n=0;
+                      if reuse {
+                          let mut rec=$kind::Record::new();
+                          loop {
+                              let result=reader.read(&mut rec);
+                              if let Some(w)=output.as_mut() { writeln!(w,"{:?} {:?}",result,rec).unwrap(); }
+                              if result.is_err() || rec.is_empty(){ break; }
+                              black_box(&rec);
+                              n+=1;
+                          }
+                      } else {
+                          for result in reader.records() {
+                              if let Some(w)=output.as_mut(){writeln!(w,"{:?}",result).unwrap();}
+                              if result.is_err(){break;}
+                              black_box(&result);
+                              n+=1;
+                          }
+                      }
+                      n
+                  }
+              }
+          }
+          stream!(fa,fasta);
+          stream!(fq,fastq);
+          fn main(){
+              let args:Vec<_>=std::env::args().collect();
+              let data=|| std::fs::File::open(&args[1]).unwrap();
+              let parse=if args[1].ends_with(".fa") {fa} else {fq};
+              let reuse=args[2]=="reuse";
+              let reps:usize=args[3].parse().unwrap();
+              if reps==0 {
+                  let mut out=BufWriter::new(std::io::stdout().lock());
+                  parse(data(),reuse,Some(&mut out));
+                  return;
+              }
+              let n=parse(data(),reuse,None);
+              assert!(n>0);
+              ALLOCS.store(0, Ordering::Relaxed);
+              REALLOCS.store(0, Ordering::Relaxed);
+              let t=Instant::now();
+              for _ in 0..reps {assert_eq!(parse(black_box(data()),reuse,None),n);}
+              let ms=t.elapsed().as_secs_f64()*1000.0/reps as f64;
+              let (alloc,realloc)=(ALLOCS.load(Ordering::Relaxed),REALLOCS.load(Ordering::Relaxed));
+              println!("{} {} {} {}",n,ms,alloc,realloc);
+          }
+          RS
+          cat >"$RUNNER_TEMP/memory.rs" <<'RS'
+          use bio::io::{fasta::{self, FastaRead}, fastq::{self, FastqRead}};
+          use std::{alloc::{System,GlobalAlloc,Layout},sync::atomic::{AtomicUsize,Ordering::Relaxed},hint::black_box};
+          static LIVE: AtomicUsize = AtomicUsize::new(0);
+          #[global_allocator]
+          static COUNT: Count = Count;
+          struct Count;
+          unsafe impl GlobalAlloc for Count {
+              unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                  let p = unsafe { System.alloc(layout) };
+                  if !p.is_null() { LIVE.fetch_add(layout.size(),Relaxed); }
+                  p
+              }
+              unsafe fn dealloc(&self,p:*mut u8,layout:Layout) {
+                  LIVE.fetch_sub(layout.size(),Relaxed);
+                  unsafe { System.dealloc(p,layout) };
+              }
+              unsafe fn realloc(&self,p:*mut u8,layout:Layout,size:usize) -> *mut u8 {
+                  let q=unsafe { System.realloc(p,layout,size) };
+                  if !q.is_null() {
+                      LIVE.fetch_sub(layout.size(),Relaxed);
+                      LIVE.fetch_add(size,Relaxed);
+                  }
+                  q
+              }
+          }
+          fn live()->usize { LIVE.load(Relaxed) }
+          macro_rules! check {
+              ($kind:ident,$head:expr,$tail:expr,$files:expr) => {{
+                  for len in [8,64,65536,1048576] {
+                      let big="z".repeat(len);
+                      let short=format!("{}short{}",$head,$tail);
+                      let data=format!("{}{}{}{}",$head,big,$tail,short.repeat(4096));
+                      let start=live();
+                      let mut reader=$kind::Reader::new(data.as_bytes());
+                      let mut record=$kind::Record::new();
+                      reader.read(&mut record).unwrap();
+                      assert_eq!(record.id(),big);
+                      for _ in 0..4096 {
+                          reader.read(&mut record).unwrap();
+                          assert_eq!(record.id(),"short");
+                          assert_eq!(record.seq(),b"ACGT");
+                          assert!(record.desc().is_none());
+                      }
+                      let short_live=live()-start;
+                      reader.read(&mut record).unwrap();
+                      assert!(record.is_empty());
+                      let eof=live()-start;
+                      drop(reader);
+                      let kept=live()-start;
+                      black_box(&record);
+                      drop(record);
+                      let residual=live() as isize-start as isize;
+                      println!("RESULT {} reuse first={} final=5 live={} eof={} record={} after_drop={}",stringify!($kind),len,short_live,eof,kept,residual);
+                      assert_eq!(residual,0);
+                  }
+                  let store=|label:&str, data:&[u8], n:usize| {
+                      let mut records=Vec::<$kind::Record>::with_capacity(n);
+                      let start=live();
+                      for row in $kind::Reader::new(data).records(){records.push(row.unwrap());}
+                      let kept=live()-start;
+                      assert_eq!(records.len(),n);
+                      let extra:usize=records.iter().map(|r|8usize.saturating_sub(r.id().len())).sum();
+                      let small=records.iter().filter(|r|r.id().len()<8).count();
+                      records.clear();
+                      let residual=live() as isize-start as isize;
+                      println!("RESULT {} iter {} n={} short={} potential={} kept={} after_clear={}",stringify!($kind),label,n,small,extra,kept,residual);
+                      assert_eq!(residual,0);
+                  };
+                  for len in [1,5,8,20] {
+                      let data=format!("{}{}{}",$head,"x".repeat(len),$tail).repeat(4096);
+                      store(&format!("id{}",len),data.as_bytes(),4096);
+                  }
+                  for (name,n) in $files {
+                      let data=std::fs::read(name).unwrap();
+                      store(name,&data,n);
+                  }
+              }}
+          }
+          fn main() {
+              println!("INPUT live requested heap bytes excluding input and outer record vector");
+              check!(fasta,">","\nACGT\n",[("hairpin.fa",28645),("mature.fa",35828)]);
+              check!(fastq,"@","\nACGT\n+\nIIII\n",[("Illimina1.8.fq",10000),("nanopore.fq",4000)]);
+          }
+          RS
+          for v in old fresh fit; do
+            cd "$GITHUB_WORKSPACE"
+            if [ "$v" = old ]; then
+              cd "$RUNNER_TEMP/base"
+              cargo generate-lockfile
+              cp Cargo.lock "$GITHUB_WORKSPACE/Cargo.lock"
+            else
+              cargo clean --release -p bio
+            fi
+            git rev-parse HEAD
+            if [ "$v" != old ]; then
+              git restore --source=HEAD -- src/io/fasta.rs src/io/fastq.rs
+              python - "$v" <<'PY'
+          import sys
+          from pathlib import Path
+          for kind,unwrap in [('fasta','unwrap'),('fastq','unwrap_or_default')]:
+              path=Path('src/io/'+kind+'.rs')
+              text=path.read_text()
+              original=f'record.id.push_str(header_fields.next().{unwrap}());'
+              assert text.count(original)==1
+              pad=' '*(8 if kind=='fasta' else 12)
+              test='record.id.capacity() == 0' if sys.argv[1]=='fresh' else 'record.id.capacity() < id.len()'
+              new=('\n'+pad).join(['let id = header_fields.next().'+unwrap+'();', 'if '+test+' {','    record.id = id.to_owned();','} else {','    record.id.push_str(id);','}'])
+              path.write_text(text.replace(original,new))
+          PY
+              git diff --check
+              git diff -- src/io
+            fi
+            mkdir -p src/bin
+            cp "$RUNNER_TEMP/memory.rs" src/bin/memory.rs
+            sed '/^#\[cfg(count)\]/,/^}/d' "$RUNNER_TEMP/read.rs" >src/bin/compare_ids.rs
+            sed '/^#\[cfg(count)\]/d' "$RUNNER_TEMP/read.rs" >src/bin/count_ids.rs
+            cargo build --locked --release --bin compare_ids --bin count_ids --bin memory
+            cp "$CARGO_TARGET_DIR/release/memory" "$RUNNER_TEMP/${v}_memory"
+            cp "$CARGO_TARGET_DIR/release/compare_ids" "$RUNNER_TEMP/$v"
+            cp "$CARGO_TARGET_DIR/release/count_ids" "$RUNNER_TEMP/${v}_count"
+          done
+      - name: Check parsed fields and errors then time both APIs without allocation instrumentation
+        run: |
+          cd "$RUNNER_TEMP"
+          for f in hairpin.fa mature.fa Illimina1.8.fq nanopore.fq; do
+            curl -fsSL --retry 3 "https://raw.githubusercontent.com/shenwei356/seqkit/be721f08f04a8122ea4fd56cce7a2ac7027bd3aa/tests/$f.gz" | gzip -dc > "$f"
+          done
+          wc -lc *.fa *.fq
+          python -u - <<'PY'
+          from pathlib import Path
+          from subprocess import check_output as run
+          from statistics import median
+          for kind in ['fa','fq']:
+              header='>' if kind=='fa' else '@'
+              tails='\r\nACGT\r\n' + ('+\r\nIIII\r\n' if kind=='fq' else '')
+              ids=['Z'*70000,'short','ž-α\tdata','x data','tiny','no-id','', 'q'*40, 'tiny', ' X Y']
+              Path('mixed.'+kind).write_bytes(''.join(header+s+tails for s in ids).encode())
+              Path('bad.'+kind).write_bytes((header+'first'+tails+header+'last'+tails).encode()+b'\xff\n')
+              Path('broken.'+kind).write_bytes((header+'one'+tails+header+'two\nACGT\n').encode())
+              Path('synthetic.'+kind).write_bytes(''.join(header+'r%09d'%i+tails for i in range(40000)).encode())
+          files=['hairpin.fa','mature.fa','Illimina1.8.fq','nanopore.fq','synthetic.fa','synthetic.fq']
+          for f in files+[prefix+'.'+kind for kind in ['fa','fq']for prefix in ['mixed','bad','broken']]:
+              for mode in ['reuse','iter']:
+                  versions=['./old','./fresh','./fit']
+                  x,y,z=[run([v,f,mode,'0']) for v in versions]
+                  assert len(x)>0 and x==y==z,(f,mode,len(x),len(y),len(z))
+                  print('CHECK',f,mode,len(x),'identical')
+                  if f not in files:continue
+                  counts=[run([v+'_count',f,mode,'1']).decode().split() for v in versions]
+                  n=int(counts[0][0])
+                  assert n==int(counts[1][0])==int(counts[2][0])
+                  assert n==[28645,35828,10000,4000,40000,40000][files.index(f)]
+                  print('CONTROL',f,mode,n,'alloc,realloc',[v[2:] for v in counts])
+                  import itertools, random
+                  samples=[[],[],[]]
+                  orders=list(itertools.permutations(range(3)))*4
+                  random.Random(100).shuffle(orders)
+                  for i,order in enumerate([(0,1,2)]+orders):
+                      for j in order:
+                          z=run([versions[j],f,mode,'16']).decode().split()
+                          assert int(z[0])==n and z[2:]==['0','0']
+                          if i:samples[j].append(float(z[1]))
+                  a,b,c=map(median,samples)
+                  print('RESULT',f,mode,n,[round(t,5)for t in (a,b,c)],'pct saved vs parent',[round((1-t/a)*100,2)for t in (b,c)],'wins vs parent',[sum(x>y for x,y in zip(samples[0],s)) for s in samples[1:]],'fit wins vs fresh',sum(x>y for x,y in zip(*samples[1:])))
+          PY
+          for v in old fresh fit; do
+            echo "CONTROL memory $v"
+            "./${v}_memory"
+          done
